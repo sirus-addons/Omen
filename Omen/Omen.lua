@@ -43,7 +43,7 @@ local RAID_CLASS_COLORS = RAID_CLASS_COLORS
 local UnitDetailedThreatSituation = UnitDetailedThreatSituation
 local UnitExists, UnitGUID, UnitName, UnitClass, UnitHealth = UnitExists, UnitGUID, UnitName, UnitClass, UnitHealth
 local UnitIsPlayer, UnitPlayerControlled, UnitCanAttack = UnitIsPlayer, UnitPlayerControlled, UnitCanAttack
-local GetNumRaidMembers, GetNumPartyMembers = GetNumRaidMembers, GetNumPartyMembers
+local GetNumGroupMembers, GetNumSubgroupMembers = GetNumGroupMembers, GetNumSubgroupMembers
 
 
 -----------------------------------------------------------------------------
@@ -99,6 +99,7 @@ local defaults = {
 			Spacing = 0,
 			AnimateBars  = true,
 			ShortNumbers = true,
+			LegacyThreatScale = false,
 			Font = "Friz Quadrata TT",
 			FontOutline = "",
 			FontColor = {r = 1, g = 1, b = 1, a = 1,},
@@ -108,6 +109,7 @@ local defaults = {
 				DRUID = true,
 				HUNTER = true,
 				MAGE = true,
+				MONK = true,
 				PALADIN = true,
 				PET = true,
 				PRIEST = true,
@@ -212,6 +214,7 @@ local showClassesOptionTable = {
 	DRUID = L["DRUID"],
 	HUNTER = L["HUNTER"],
 	MAGE = L["MAGE"],
+	MONK = LOCALIZED_CLASS_NAMES_MALE.MONK or "Monk",
 	PALADIN = L["PALADIN"],
 	PET = L["PET"],
 	PRIEST = L["PRIEST"],
@@ -288,7 +291,7 @@ local function stopmoving(self)
 		Omen:UpdateBars()
 		Omen.Anchor.IsMovingOrSizing = nil
 	end
-	if self == Omen.Anchor then db.Shown = self:IsShown() end
+	if self == Omen.Anchor and not testMode then db.Shown = self:IsShown() end
 end
 local function sizing(self)
 	local w = Omen.Anchor:GetWidth()
@@ -348,7 +351,7 @@ function Omen:CreateFrames()
 	self.Anchor:SetWidth(225)
 	self.Anchor:SetHeight(150)
 	self.Anchor:SetScript("OnHide", stopmoving)
-	self.Anchor:SetScript("OnShow", function(self) db.Shown = true Omen:UpdateBars() end)
+	self.Anchor:SetScript("OnShow", function(self) if not testMode then db.Shown = true end Omen:UpdateBars() end)
 
 	-- Create Title
 	self.Title = CreateFrame("Button", "OmenTitle", self.Anchor)
@@ -465,9 +468,20 @@ function Omen:CreateFrames()
 	self.CreateFrames = nil
 end
 
+local oldTestMode, oldLocked, profilePending
+function Omen:EndPreview()
+	if oldTestMode ~= nil then
+		db.Locked = oldLocked
+		oldTestMode, oldLocked = nil, nil
+	end
+	self:SetTestMode(false)
+end
+
 function Omen:OnInitialize()
 	-- Create savedvariables
 	self.db = LibStub("AceDB-3.0"):New("Omen3DB", defaults)
+	self.db.RegisterCallback(self, "OnProfileShutdown", "EndPreview")
+	self.db.RegisterCallback(self, "OnDatabaseShutdown", "EndPreview")
 	self.db.RegisterCallback(self, "OnProfileChanged", "OnProfileChanged")
 	self.db.RegisterCallback(self, "OnProfileCopied", "OnProfileChanged")
 	self.db.RegisterCallback(self, "OnProfileReset", "OnProfileChanged")
@@ -504,27 +518,24 @@ function Omen:PLAYER_LOGIN()
 	if not db.Shown then self.Anchor:Hide() end -- Auto-show/hide will override this later if enabled
 
 	-- Optional !ClassColors addon support
-	if CUSTOM_CLASS_COLORS then
+	if CUSTOM_CLASS_COLORS and CUSTOM_CLASS_COLORS.RegisterCallback then
 		CUSTOM_CLASS_COLORS:RegisterCallback("UpdateBars", self)
 	end
 
 	-- ConfigMode support
 	do
 		CONFIGMODE_CALLBACKS = CONFIGMODE_CALLBACKS or {}
-		local oldTestMode = testMode
-		local oldLocked = db.Locked
 		function CONFIGMODE_CALLBACKS.Omen(action)
-			if action == "ON" then
+			if not Omen:IsEnabled() then return end
+			if action == "ON" and oldTestMode == nil then
 				oldTestMode = testMode
 				oldLocked = db.Locked
-				testMode = true
 				db.Locked = false
-				Omen:Toggle(true)
-			elseif action == "OFF" then
-				testMode = oldTestMode
+				Omen:SetTestMode(true)
+			elseif action == "OFF" and oldTestMode ~= nil then
 				db.Locked = oldLocked
-				manualToggle = false
-				Omen:UpdateVisible()
+				Omen:SetTestMode(oldTestMode)
+				oldTestMode, oldLocked = nil, nil
 			end
 			Omen:UpdateGrips()
 			Omen:UpdateBars()
@@ -588,10 +599,9 @@ function Omen:OnEnable()
 	self:RegisterEvent("UNIT_THREAT_SITUATION_UPDATE")
 	self:RegisterEvent("PLAYER_TARGET_CHANGED")
 
-	self:RegisterEvent("PARTY_MEMBERS_CHANGED")
-	self:RegisterEvent("UNIT_PET", "PARTY_MEMBERS_CHANGED")
-	self:RegisterEvent("UNIT_NAME_UPDATE", "PARTY_MEMBERS_CHANGED")
-	--self:RegisterEvent("RAID_ROSTER_UPDATE", "PARTY_MEMBERS_CHANGED") -- Is this needed?
+	self:RegisterEvent("GROUP_ROSTER_UPDATE")
+	self:RegisterEvent("UNIT_PET", "GROUP_ROSTER_UPDATE")
+	self:RegisterEvent("UNIT_NAME_UPDATE", "GROUP_ROSTER_UPDATE")
 
 	self:RegisterEvent("PLAYER_UPDATE_RESTING", "UpdateVisible")
 	self:RegisterEvent("PLAYER_ENTERING_WORLD")
@@ -601,15 +611,22 @@ function Omen:OnEnable()
 		self:RegisterEvent("PLAYER_REGEN_DISABLED", "UpdateVisible")
 		self:RegisterEvent("PLAYER_REGEN_ENABLED", "UpdateVisible")
 	end
-	if db.UseFocus then
-		self:RegisterEvent("UNIT_TARGET")
-	end
+	self:RegisterEvent("UNIT_TARGET")
+	self:RegisterEvent("PLAYER_FOCUS_CHANGED", "PLAYER_TARGET_CHANGED")
 
-	self:PARTY_MEMBERS_CHANGED()
+	if profilePending then
+		profilePending = nil
+		self:OnProfileChanged("OnProfileChanged", self.db)
+	end
+	self:GROUP_ROSTER_UPDATE()
 	self:PLAYER_TARGET_CHANGED()
 end
 
 function Omen:OnDisable()
+	local shown = db.Shown
+	self:EndPreview()
+	self:ResetThreatEffects()
+	self:ClearAll()
 	-- Cancel all timers (well at least nil them all
 	-- out in timers[], since AceTimer-3.0 cancels
 	-- them all OnDisable anyway).
@@ -619,11 +636,26 @@ function Omen:OnDisable()
 	end
 
 	self:_toggle(false)
+	db.Shown = shown
+	profilePending = true
 end
 
 function Omen:OnProfileChanged(event, database, newProfileKey)
+	if event == "OnProfileCopied" or event == "OnProfileReset" then
+		oldTestMode, oldLocked = nil, nil
+	end
 	db = database.profile
+	if not self:IsEnabled() then
+		profilePending = true
+		return
+	end
+	local shown = db.Shown ~= false
+	self:SetTestMode(false)
+	self:ResetThreatEffects()
+	self:ClearAll()
+	manualToggle = false
 	self:SetSinkStorage(db.Warnings.SinkOptions)
+	self:_toggle(shown)
 	self:SetAnchors(true)
 	self.Anchor:SetAlpha(db.Alpha)
 	self.Anchor:SetFrameStrata(strsub(db.FrameStrata, 3))
@@ -650,11 +682,6 @@ function Omen:OnProfileChanged(event, database, newProfileKey)
 	else
 		self:UnregisterEvent("PLAYER_REGEN_DISABLED")
 		self:UnregisterEvent("PLAYER_REGEN_ENABLED")
-	end
-	if db.UseFocus then
-		self:RegisterEvent("UNIT_TARGET")
-	else
-		self:UnregisterEvent("UNIT_TARGET")
 	end
 	local f = self.TPSUpdateFrame
 	if f then
@@ -723,6 +750,10 @@ end
 
 -- For public use
 function Omen:Toggle(setting)
+	if testMode and (setting == false or setting == nil and self.Anchor:IsShown()) then
+		self:SetTestMode(false)
+		setting = false
+	end
 	-- Don't set the manualToggle flag if "Hide Omen on 0 bars" option is active
 	if not (db.Autocollapse and db.CollapseHide) then
 		manualToggle = true
@@ -731,7 +762,9 @@ function Omen:Toggle(setting)
 end
 
 -- For internal use
+local collapsed
 function Omen:_toggle(setting)
+	collapsed = false
 	if setting == nil then
 		setting = not self.Anchor:IsShown()
 	end
@@ -742,35 +775,46 @@ function Omen:_toggle(setting)
 	end
 end
 
-function Omen:UpdateVisible(event)
-	local t = db.ShowWith
-	if not t.UseShowWith or manualToggle then return end
+local beforeTest
+function Omen:SetTestMode(enabled)
+	enabled = not not enabled
+	if enabled == testMode then return end
+	testMode = enabled
+	if enabled then
+		beforeTest = { shown = self.Anchor:IsShown(), manual = manualToggle, collapsed = collapsed }
+		self:ClearAll()
+		self:_toggle(true)
+	else
+		self:ClearAll()
+		manualToggle = beforeTest.manual
+		self:_toggle(beforeTest.shown)
+		collapsed = beforeTest.collapsed
+		beforeTest = nil
+		self:UpdateVisible()
+	end
+	self:UpdateBars()
+end
 
-	-- Hide if HideWhenOOC option is on, we're not in combat, and the triggering event is not
-	-- "PLAYER_REGEN_DISABLED" (we're out of combat during this event just before entering combat)
-	if t.HideWhenOOC and not InCombatLockdown() and event ~= "PLAYER_REGEN_DISABLED" then
+local function shouldShow(event)
+	if testMode then return true end
+	local t = db.ShowWith
+	if not t.UseShowWith or manualToggle then return Omen.Anchor:IsShown() or collapsed end
+	if t.HideWhenOOC and not InCombatLockdown() and event ~= "PLAYER_REGEN_DISABLED" then return false end
+	local _, kind = IsInInstance()
+	if t.HideWhileResting and IsResting() or t.HideInPVP and (kind == "pvp" or kind == "arena") then return false end
+	return (t.Pet and UnitExists("pet")) or (t.Party and inParty) or (t.Raid and inRaid)
+		or (t.Alone and not inParty and not inRaid and not UnitExists("pet"))
+end
+
+function Omen:UpdateVisible(event)
+	local show = shouldShow(event)
+	if show and not testMode and db.Autocollapse and db.CollapseHide and self.BarList.barsShown == 0 then
+		self:UpdateBars()
 		self:_toggle(false)
+		collapsed = true
 		return
 	end
-
-	-- Check for pet|party|raid|alone
-	local show = (t.Pet and UnitExists("pet")) or
-		(t.Party and inParty) or
-		(t.Raid and inRaid) or
-		(t.Alone and not inParty and not inRaid and not UnitExists("pet"))
-
-	-- Then hide override if necessary for resting|pvp
-	local inInstance, instanceType = IsInInstance()
-	if (t.HideWhileResting and IsResting()) or (t.HideInPVP and (instanceType == "pvp" or instanceType == "arena")) then
-		show = false
-	end
-
-	-- Hide if Autocollapse and Hide Omen on 0 Bars are both active and there are 0 bars.
-	if db.Autocollapse and db.CollapseHide and self.BarList.barsShown == 0 then
-		show = false
-	end
-
-	self:_toggle(show)
+	self:_toggle(not not show)
 end
 
 local bgFrame = {insets = {}}
@@ -837,8 +881,19 @@ function Omen:UpdateBackdrop()
 	self:UpdateBars()
 end
 
+local cyrillicFonts = GetLocale() == "ruRU" and {
+	["fonts\\frizqt__.ttf"] = [[Fonts\FRIZQT___CYR.TTF]],
+	["fonts\\morpheus.ttf"] = [[Fonts\MORPHEUS_CYR.TTF]],
+	["fonts\\skurri.ttf"] = [[Fonts\SKURRI_CYR.TTF]],
+}
+
+local function fetchFont(key)
+	local font = LSM:Fetch("font", key) or STANDARD_TEXT_FONT
+	return cyrillicFonts and type(font) == "string" and cyrillicFonts[font:lower()] or font
+end
+
 function Omen:UpdateTitleBar()
-	local font = LSM:Fetch("font", db.TitleBar.Font)
+	local font = fetchFont(db.TitleBar.Font)
 	local size = db.TitleBar.FontSize
 	local flags = db.TitleBar.FontOutline
 	local color = db.TitleBar.FontColor
@@ -901,12 +956,7 @@ end
 
 function Omen:ToggleFocus()
 	db.UseFocus = not db.UseFocus
-	if db.UseFocus then
-		Omen:RegisterEvent("UNIT_TARGET")
-	else
-		Omen:UnregisterEvent("UNIT_TARGET")
-	end
-	Omen:UpdateBars()
+	self:PLAYER_TARGET_CHANGED()
 end
 
 function Omen:UpdateRaidClassColors()
@@ -945,7 +995,7 @@ function Omen:Flash()
 				if alpha < 0.15 then
 					self:SetAlpha(alpha / 0.15)
 				elseif alpha < 0.9 then
-					self:SetAlpha(1 - (alpha - 0.15) / 0.6)
+					self:SetAlpha(max(0, 1 - (alpha - 0.15) / 0.6))
 				else
 					self:SetAlpha(0)
 				end
@@ -963,47 +1013,65 @@ end
 -- This function is adapted from Omen2 to be self-contained,
 -- which was initially taken from BigWigs
 function Omen:Shake()
+	if (WorldFrame:IsProtected() and InCombatLockdown()) or WorldFrame:GetNumPoints() == 0 then return end
 	local shaker = self.ShakerFrame
 	if not shaker then
 		shaker = CreateFrame("Frame", "OmenShaker", UIParent)
 		shaker:Hide()
+		local function place(self, x, y)
+			local points = self.originalPoints
+			if self.dx then
+				if WorldFrame:GetNumPoints() ~= #points then return false end
+				for i,v in ipairs(points) do
+					local p, parent, relative, left, top = WorldFrame:GetPoint(i)
+					if p ~= v[1] or parent ~= v[2] or relative ~= v[3] or
+						math.abs((left or 0) - (v[4] or 0) - self.dx) > 0.1 or
+						math.abs((top or 0) - (v[5] or 0) - self.dy) > 0.1 then return false end
+				end
+			end
+			WorldFrame:ClearAllPoints()
+			for i,v in ipairs(points) do
+				WorldFrame:SetPoint(v[1], v[2], v[3], (v[4] or 0) + x, (v[5] or 0) + y)
+			end
+			self.dx, self.dy = x, y
+			return true
+		end
+		shaker:SetScript("OnEvent", function(self)
+			if InCombatLockdown() then return end
+			self:UnregisterEvent("PLAYER_REGEN_ENABLED")
+			place(self, 0, 0)
+			self.pending = nil
+		end)
 		shaker:SetScript("OnUpdate", function(self, elapsed)
-			elapsed = self.elapsed + elapsed
-			local x, y = 0, 0 -- Resets to original position if we're supposed to stop.
-			if elapsed >= 0.8 then
-				self:Hide()
-			else
-				x, y = random(-8, 8), random(-8, 8)
-			end
 			if WorldFrame:IsProtected() and InCombatLockdown() then
-				if not shaker.fail then
-					Omen:Print(L["|cffff0000Error:|r Omen cannot use shake warning if you have turned on nameplates at least once since logging in."])
-					shaker.fail = true
+				if self.dx then
+					self.pending = true
+					self:RegisterEvent("PLAYER_REGEN_ENABLED")
 				end
 				self:Hide()
-			else
-				WorldFrame:ClearAllPoints()
-				for i = 1, #self.originalPoints do
-					local v = self.originalPoints[i]
-					WorldFrame:SetPoint(v[1], v[2], v[3], v[4] + x, v[5] + y)
-				end
+				return
 			end
-			self.elapsed = elapsed
+			self.elapsed = self.elapsed + elapsed
+			if self.elapsed >= 0.8 then
+				place(self, 0, 0)
+				self:Hide()
+			elseif not place(self, random(-8, 8), random(-8, 8)) then
+				self:Hide()
+			end
 		end)
 		shaker:SetScript("OnShow", function(self)
 			-- Store old worldframe positions, we need them all, people have frame modifiers for it
-			if not self.originalPoints then
-				self.originalPoints = {}
-				for i = 1, WorldFrame:GetNumPoints() do
-					tinsert(self.originalPoints, {WorldFrame:GetPoint(i)})
-				end
+			self.originalPoints = {}
+			for i = 1, WorldFrame:GetNumPoints() do
+				tinsert(self.originalPoints, {WorldFrame:GetPoint(i)})
 			end
+			self.dx, self.dy = nil, nil
 			self.elapsed = 0
 		end)
 		self.ShakerFrame = shaker
 	end
 
-	shaker:Show()
+	if not shaker.pending then shaker:Show() end
 end
 
 function Omen:Warn(sound, flash, shake, message)
@@ -1017,6 +1085,13 @@ end
 -----------------------------------------------------------------------------
 -- Omen bar stuff
 
+local function stopBarAnimation(bar)
+	if not bar.animData[1] then return end
+	bar:SetScript("OnUpdate", nil)
+	bar.animationCursor = 0
+	wipe(bar.animData)
+end
+
 do
 	-- OnUpdate function for bar animation, lasts 0.25 seconds
 	local function animate(self, elapsed)
@@ -1024,15 +1099,9 @@ do
 		local animData = self.animData
 		if t >= 0.25 then
 			self.texture2:SetWidth(animData[4])
-			animData[6] = nil
-			animData[5] = nil
-			animData[4] = nil
 			self.texture:SetWidth(animData[1])
-			animData[3] = nil
-			animData[2] = nil
-			animData[1] = nil
-			t = 0
-			self:SetScript("OnUpdate", nil)
+			stopBarAnimation(self)
+			return
 		else
 			self.texture:SetWidth(animData[2] + animData[3] * t / 0.25)
 			self.texture2:SetWidth(animData[5] + animData[6] * t / 0.25)
@@ -1049,7 +1118,10 @@ do
 		local currentWidth = self.texture:GetWidth()
 		local currentWidth2 = self.texture2:GetWidth()
 		--if currentWidth > self:GetWidth() then currentWidth = self:GetWidth() end
-		if val == currentWidth and val2 == currentWidth2 then return end -- the current width is already the target width
+		if val == currentWidth and val2 == currentWidth2 then
+			stopBarAnimation(self)
+			return
+		end
 		animData[1] = val
 		animData[2] = currentWidth
 		animData[3] = val - currentWidth
@@ -1080,7 +1152,7 @@ do
 		bar.Text1 = bar:CreateFontString(nil, nil, "GameFontNormalSmall")
 		bar.Text1:SetPoint("LEFT", bar, "LEFT", 5, 1)
 		bar.Text1:SetJustifyH("LEFT")
-		bar.Text1:SetFont(LSM:Fetch("font", db.Bar.Font), db.Bar.FontSize, db.Bar.FontOutline)
+		bar.Text1:SetFont(fetchFont(db.Bar.Font), db.Bar.FontSize, db.Bar.FontOutline)
 		bar.Text1:SetTextColor(color.r, color.g, color.b, color.a)
 		bar.Text1:SetWidth(db.VGrip1 - 5)
 		bar.Text1:SetHeight(db.Bar.FontSize)
@@ -1089,7 +1161,7 @@ do
 		bar.Text2 = bar:CreateFontString(nil, nil, "GameFontNormalSmall")
 		bar.Text2:SetPoint("RIGHT", bar, "RIGHT", -5, 1)
 		bar.Text2:SetJustifyH("RIGHT")
-		bar.Text2:SetFont(LSM:Fetch("font", db.Bar.Font), db.Bar.FontSize, db.Bar.FontOutline)
+		bar.Text2:SetFont(fetchFont(db.Bar.Font), db.Bar.FontSize, db.Bar.FontOutline)
 		bar.Text2:SetTextColor(color.r, color.g, color.b, color.a)
 		if db.Bar.ShowTPS then
 			bar.Text2:SetWidth(Omen.BarList:GetWidth() - db.VGrip2 - 5)
@@ -1102,7 +1174,7 @@ do
 		bar.Text3 = bar:CreateFontString(nil, nil, "GameFontNormalSmall")
 		bar.Text3:SetPoint("LEFT", bar.Text1, "RIGHT", 0, 0)
 		bar.Text3:SetJustifyH("RIGHT")
-		bar.Text3:SetFont(LSM:Fetch("font", db.Bar.Font), db.Bar.FontSize, db.Bar.FontOutline)
+		bar.Text3:SetFont(fetchFont(db.Bar.Font), db.Bar.FontSize, db.Bar.FontOutline)
 		bar.Text3:SetTextColor(color.r, color.g, color.b, color.a)
 		bar.Text3:SetWidth(db.VGrip2 - db.VGrip1 - 5)
 		bar.Text3:SetHeight(db.Bar.FontSize)
@@ -1128,6 +1200,7 @@ do
 		bar.animData = {}
 		bar.animationCursor = 0
 		bar.AnimateTo = AnimateTo
+		bar:SetScript("OnHide", stopBarAnimation)
 
 		if barID == 0 then
 			bar.Text1:SetText(L["Name"])
@@ -1176,7 +1249,7 @@ function Omen:ReAnchorBars()
 end
 
 function Omen:UpdateBarLabelSettings()
-	local font = LSM:Fetch("font", db.Bar.Font)
+	local font = fetchFont(db.Bar.Font)
 	local size = db.Bar.FontSize
 	local flags = db.Bar.FontOutline
 	local color = db.Bar.InvertColors and db.Bar.BarColor or db.Bar.FontColor
@@ -1221,6 +1294,7 @@ function Omen:UpdateBarTextureSettings()
 	local texturepath = LSM:Fetch("statusbar", db.Bar.Texture)
 	for i = 0, #bars do
 		bars[i].texture:SetTexture(texturepath)
+		bars[i].texture2:SetTexture(texturepath)
 	end
 end
 
@@ -1249,26 +1323,22 @@ function Omen:UNIT_THREAT_SITUATION_UPDATE(...)
 end
 
 function Omen:PLAYER_TARGET_CHANGED()
-	-- Stop our unit update timer for updating threat on "targettarget"
-	if timers.UpdateBars then
-		self:CancelTimer(timers.UpdateBars, true)
-		timers.UpdateBars = nil
-	end
 	self:UpdateBars()
 end
 
 function Omen:UNIT_TARGET(event, unitID)
-	if unitID == "focus" and db.UseFocus and self.unitID == "focustarget" then
+	if unitID == "target" or unitID == "focus" and db.UseFocus then
 		self:UpdateBars()
 	end
 end
 
 local lastPartyUpdateTime = GetTime()
 
-function Omen:PARTY_MEMBERS_CHANGED()
+function Omen:GROUP_ROSTER_UPDATE(event, unit)
+	if event == "UNIT_NAME_UPDATE" and unit and unit ~= "player" and unit ~= "pet" and not unit:match("^party") and not unit:match("^raid") then return end
 	local oldInParty, oldInRaid = inParty, inRaid
-	inParty = GetNumPartyMembers() > 0
-	inRaid = GetNumRaidMembers() > 0
+	inRaid = IsInRaid()
+	inParty = not inRaid and GetNumSubgroupMembers() > 0
 	if oldInParty ~= inParty or oldInRaid ~= inRaid then manualToggle = false end
 	self:UpdateVisible()
 
@@ -1298,8 +1368,8 @@ function Omen:UpdatePartyGUIDs()
 	else
 		timers.UpdatePartyGUIDs = self:ScheduleTimer("UpdatePartyGUIDs", 0.5)
 	end
-	if UnitExists("pet") then
-		local petGUID = UnitGUID("pet")
+	local petGUID = UnitGUID("pet")
+	if petGUID then
 		guidClassLookup[petGUID] = "PET"
 		guidNameLookup[petGUID] = UnitName("pet")--.." ["..UnitName("player").."]"
 	end
@@ -1307,7 +1377,7 @@ function Omen:UpdatePartyGUIDs()
 	if inParty or inRaid then
 		local playerFmt = inRaid and rID or pID
 		local petFmt = inRaid and rpID or ppID
-		local currentPartySize = inRaid and GetNumRaidMembers() or GetNumPartyMembers()
+		local currentPartySize = inRaid and GetNumGroupMembers() or GetNumSubgroupMembers()
 
 		for i = 1, currentPartySize do
 			local unitID = playerFmt[i]
@@ -1329,6 +1399,7 @@ function Omen:UpdatePartyGUIDs()
 	end
 	guidNameLookup["AGGRO"] = L["> Pull Aggro <"]
 	guidClassLookup["AGGRO"] = "AGGRO"
+	self:UpdateBars()
 end
 
 
@@ -1352,114 +1423,125 @@ For Mirror Image, Fade
 2. Stop recording when buff expires
 ]]
 
-function Omen:COMBAT_LOG_EVENT_UNFILTERED(event, timestamp, eventtype, srcGUID, srcName, srcFlags, dstGUID, dstName, dstFlags, ...)
-	if eventtype == "SPELL_CAST_SUCCESS" then
-		local spellID = ...
-		if spellID == 34477 or spellID == 57934 then  -- Misdirection and Tricks of the Trade
-			--self:Print("|cff40ff40"..srcName.."|r cast "..GetSpellLink(spellID).." on |cffff4040"..dstName.."|r")
-			mdtricksActors[srcGUID] = dstGUID
-		end
+local transferTimers, transferTargets, fadeTimers = {}, {}, {}
+local fadeDurations = { [55342] = 30, [586] = 10, [316254] = 0, [316255] = 3 }
 
-	elseif eventtype == "SPELL_AURA_APPLIED" then
-		local spellID = ...
-		local mdtricksTarget = mdtricksActors[srcGUID]
+local function scaleThreat(value)
+	if value then return db.Bar.LegacyThreatScale and value / 100 or value end
+end
 
-		-- Misdirection and Tricks of the Trade buff
-		if mdtricksTarget and not mdtricksActiveActors[srcGUID] and (spellID == 35079 or spellID == 59628) then
-			-- This will almost never trigger because the first damage event is usually before the buff gain
-			-- except for Sap which counts as a trigger to start Tricks
-			--self:Print("|cff40ff40"..srcName.."|r transferring threat with "..GetSpellLink(spellID))
-			mdtricksActiveActors[srcGUID] = mdtricksTarget
-			tempThreatExpire[srcGUID] = GetTime() + 30
-			self:ScheduleTimer("ThreatExpire", 30, srcGUID)
+local function cancelEffectTimer(list, guid)
+	if list[guid] then
+		Omen:CancelTimer(list[guid], true)
+		list[guid] = nil
+	end
+end
 
-		elseif spellID == 55342 or spellID == 586 or spellID == 316254 or spellID == 316255 then -- Mirror Image, Fade, Shadowmeld, Blur
-			-- The aura event for this always occurs before the one for SPELL_CAST_SUCCESS
-			--self:Print("|cff40ff40"..srcName.."|r casts "..GetSpellLink(spellID).." on ".."|cff40ff40"..dstName.."|r")
-			mifadeThreat[dstGUID] = newTable()
-			if spellID == 55342 then -- Mirror Image
-				tempThreatExpire[dstGUID] = GetTime() + 30
-				self:ScheduleTimer("FadeExpire", 30, dstGUID)
-				mifadeThreat[dstGUID].display = true
-			elseif spellID == 586 then -- Fade
-				tempThreatExpire[dstGUID] = GetTime() + 10
-				self:ScheduleTimer("FadeExpire", 10, dstGUID)
-				mifadeThreat[dstGUID].display = true
-			elseif spellID == 316254 then -- Shadowmeld
-				tempThreatExpire[dstGUID] = nil
-				mifadeThreat[dstGUID].display = true
-			elseif spellID == 316255 then -- Blur
-				tempThreatExpire[dstGUID] = GetTime() + 3
-				self:ScheduleTimer("FadeExpire", 3, dstGUID)
-				mifadeThreat[dstGUID].display = true
+local function scheduleTransfer(guid)
+	cancelEffectTimer(transferTimers, guid)
+	tempThreatExpire[guid] = GetTime() + 30
+	transferTimers[guid] = Omen:ScheduleTimer("ThreatExpire", 30, guid)
+end
+
+local function refreshFade(guid)
+	local fade = mifadeThreat[guid]
+	if not fade then return end
+	cancelEffectTimer(fadeTimers, guid)
+	local now, expires = GetTime()
+	for id, deadline in pairs(fade.effects) do
+		if deadline > 0 then
+			if deadline <= now then
+				fade.effects[id] = nil
+			elseif not expires or expires > deadline then
+				expires = deadline
 			end
-			self:RecordThreat(dstGUID)
-
-		elseif spellID == 32612 and mifadeThreat[srcGUID] then -- Invisibility buff while Mirror Image is active
-			wipe(mifadeThreat[srcGUID])
-
 		end
+	end
+	if not next(fade.effects) then
+		Omen:FadeExpire(guid)
+		return
+	end
+	fade.expires = expires
+	if expires then fadeTimers[guid] = Omen:ScheduleTimer(refreshFade, expires - now, guid) end
+	Omen:UpdateBars()
+end
 
-	elseif eventtype == "SPELL_AURA_REMOVED" then
-		local spellID = ...
-		if spellID == 35079 or spellID == 59628 then
-			--self:Print(GetSpellLink(spellID).." fades from |cffff4040"..srcName.."|r")
-			mdtricksActors[dstGUID] = nil
-			mdtricksActiveActors[dstGUID] = nil
-		elseif spellID == 55342 or spellID == 586 or spellID == 316254 or spellID == 316255 then
-			--self:Print(GetSpellLink(spellID).." fades from |cffff4040"..dstName.."|r")
+function Omen:COMBAT_LOG_EVENT_UNFILTERED(event, timestamp, eventtype, hideCaster, srcGUID, srcName, srcFlags, srcRaidFlags, dstGUID, dstName, dstFlags, dstRaidFlags, ...)
+	if not dstGUID then return end
+	local spellID = ...
+	if eventtype == "SPELL_CAST_SUCCESS" then
+		if srcGUID and (spellID == 34477 or spellID == 57934) then
+			if transferTimers[srcGUID] then self:ThreatExpire(srcGUID) end
+			mdtricksActors[srcGUID] = dstGUID
+			transferTargets[srcGUID] = dstGUID
+			scheduleTransfer(srcGUID)
+		end
+	elseif eventtype == "SPELL_AURA_APPLIED" or eventtype == "SPELL_AURA_REFRESH" then
+		local target = mdtricksActors[srcGUID]
+		local duration = fadeDurations[spellID]
+		if target and not mdtricksActiveActors[srcGUID] and (spellID == 35079 or spellID == 59628) then
+			mdtricksActiveActors[srcGUID] = target
+			scheduleTransfer(srcGUID)
+		elseif duration then
+			local fade = mifadeThreat[dstGUID]
+			if not fade then
+				fade = newTable()
+				fade.effects = newTable()
+				mifadeThreat[dstGUID] = fade
+				self:RecordThreat(dstGUID)
+			end
+			fade.display = true
+			fade.effects[spellID] = duration > 0 and GetTime() + duration or 0
+			refreshFade(dstGUID)
+		elseif spellID == 32612 and mifadeThreat[dstGUID] then
 			self:FadeExpire(dstGUID)
 		end
-
-	else
-		-- Track damage done by players with active MD or Tricks
-		local mdtricksTarget = mdtricksActors[srcGUID]
-		if mdtricksTarget then
-			local _, damage
-			if eventtype == "SPELL_DAMAGE" or eventtype == "RANGE_DAMAGE" or eventtype == "SPELL_PERIODIC_DAMAGE" then
-				_, _, _, damage = ...
-			elseif eventtype == "SWING_DAMAGE" then
-				damage = ...
-			end
-			if damage then
-				-- We assume the first damage event starts the 30 sec timer
-				-- We usually can't use the buff gained event because it occurs
-				-- after the damage attack event that triggers it to start
-				--self:Print(eventtype, srcName, damage)
-				if not mdtricksActiveActors[srcGUID] then
-					--self:Print("|cff40ff40"..srcName.."|r triggered threat transfer with damage")
-					mdtricksActiveActors[srcGUID] = mdtricksTarget
-					tempThreatExpire[srcGUID] = GetTime() + 30
-					self:ScheduleTimer("ThreatExpire", 30, srcGUID)
-				end
-				-- Do nothing if it did 0 damage
-				if damage < 1 then return end
-				-- Create tables
-				tempThreat[dstGUID] = tempThreat[dstGUID] or newTable()
-				local t = tempThreat[dstGUID]
-				t[mdtricksTarget] = t[mdtricksTarget] or newTable()
-				t = t[mdtricksTarget]
-				-- Damage
-				t[srcGUID] = (t[srcGUID] or 0) + damage
-				t.total = (t.total or 0) + damage
-			end
-
-		elseif mifadeThreat[srcGUID] then
-			local _, damage
-			if eventtype == "SPELL_DAMAGE" or eventtype == "RANGE_DAMAGE" or eventtype == "SPELL_PERIODIC_DAMAGE" then
-				_, _, _, damage = ...
-			elseif eventtype == "SWING_DAMAGE" then
-				damage = ...
-			end
-			if damage then
-				--self:Print(eventtype, srcName, damage)
-				mifadeThreat[srcGUID][dstGUID] = (mifadeThreat[srcGUID][dstGUID] or 0) + damage * 10
-			end
+	elseif eventtype == "SPELL_AURA_REMOVED" then
+		if spellID == 35079 or spellID == 59628 then
+			mdtricksActors[dstGUID] = nil
+			mdtricksActiveActors[dstGUID] = nil
+		elseif fadeDurations[spellID] and mifadeThreat[dstGUID] then
+			mifadeThreat[dstGUID].effects[spellID] = nil
+			refreshFade(dstGUID)
 		end
+	elseif eventtype == "UNIT_DIED" or eventtype == "UNIT_DESTROYED" then
+		if transferTimers[dstGUID] then self:ThreatExpire(dstGUID) end
+		for source, target in pairs(transferTargets) do
+			if target == dstGUID then self:ThreatExpire(source) end
+		end
+		if mifadeThreat[dstGUID] then self:FadeExpire(dstGUID) end
+		if tempThreat[dstGUID] then tempThreat[dstGUID] = delTable(tempThreat[dstGUID]) end
+	elseif srcGUID and (mdtricksActors[srcGUID] or mifadeThreat[srcGUID]) then
+		local damage
+		if eventtype == "SWING_DAMAGE" then
+			damage = ...
+		elseif eventtype == "SPELL_DAMAGE" or eventtype == "RANGE_DAMAGE" or eventtype == "SPELL_PERIODIC_DAMAGE" then
+			damage = select(4, ...)
+		end
+		if type(damage) ~= "number" or damage < 1 then return end
+		local target = mdtricksActors[srcGUID]
+		if target then
+			if not mdtricksActiveActors[srcGUID] then
+				mdtricksActiveActors[srcGUID] = target
+				scheduleTransfer(srcGUID)
+			end
+			local receivers = tempThreat[dstGUID] or newTable()
+			tempThreat[dstGUID] = receivers
+			local sources = receivers[target] or newTable()
+			receivers[target] = sources
+			sources[srcGUID] = (sources[srcGUID] or 0) + damage
+			sources.total = (sources.total or 0) + damage
+		else
+			local fade = mifadeThreat[srcGUID]
+			fade[dstGUID] = (fade[dstGUID] or 0) + damage
+		end
+		if dstGUID == self.guid then self:UpdateBars() end
 	end
 end
 
 function Omen:ThreatExpire(srcGUID)
+	cancelEffectTimer(transferTimers, srcGUID)
+	self:UpdateBars()
 	-- Remove all temp threat caused by srcGUID
 	for mobGUID, recvTbl in pairs(tempThreat) do
 		for recvGUID, srcTbl in pairs(recvTbl) do
@@ -1477,21 +1559,22 @@ function Omen:ThreatExpire(srcGUID)
 		end
 	end
 	tempThreatExpire[srcGUID] = nil
+	transferTargets[srcGUID] = nil
 	mdtricksActors[srcGUID] = nil
 	mdtricksActiveActors[srcGUID] = nil
 	--if next(tempThreat) == nil then --self:Print("Good") end -- Sanity check
 end
 
 function Omen:FadeExpire(srcGUID)
-	-- Remove all threat caused by srcGUID
+	cancelEffectTimer(fadeTimers, srcGUID)
 	mifadeThreat[srcGUID] = delTable(mifadeThreat[srcGUID])
-	tempThreatExpire[srcGUID] = nil
+	self:UpdateBars()
 end
 
 local function recordThreat(unitid, mobunitid, srcGUID)
-	if UnitCanAttack(unitid, mobunitid) then
-		local threatValue = select(5, UnitDetailedThreatSituation(unitid, mobunitid))
-		mifadeThreat[srcGUID][UnitGUID(mobunitid)] = threatValue
+	local guid = UnitGUID(mobunitid)
+	if guid and UnitCanAttack(unitid, mobunitid) then
+		mifadeThreat[srcGUID][guid] = scaleThreat(select(5, UnitDetailedThreatSituation(unitid, mobunitid)))
 	end
 end
 
@@ -1502,7 +1585,7 @@ function Omen:RecordThreat(srcGUID)
 		unitID = "player"
 	end
 	if not unitID and inRaid then
-		for i = 1, GetNumRaidMembers() do
+		for i = 1, GetNumGroupMembers() do
 			if UnitGUID(rID[i]) == srcGUID then
 				unitID = rID[i]
 				break
@@ -1510,7 +1593,7 @@ function Omen:RecordThreat(srcGUID)
 		end
 	end
 	if not unitID and inParty then
-		for i = 1, GetNumPartyMembers() do
+		for i = 1, GetNumSubgroupMembers() do
 			if UnitGUID(pID[i]) == srcGUID then
 				unitID = pID[i]
 				break
@@ -1523,14 +1606,14 @@ function Omen:RecordThreat(srcGUID)
 	-- Record the threat of this unitID on all reachable targets
 	if inParty or inRaid then
 		if inRaid then
-			for i = 1, GetNumRaidMembers() do
+			for i = 1, GetNumGroupMembers() do
 				recordThreat(unitID, rID[i], srcGUID)
 				recordThreat(unitID, rpID[i], srcGUID)
 				recordThreat(unitID, rtID[i], srcGUID)
 				recordThreat(unitID, rptID[i], srcGUID)
 			end
 		else
-			for i = 1, GetNumPartyMembers() do
+			for i = 1, GetNumSubgroupMembers() do
 				recordThreat(unitID, pID[i], srcGUID)
 				recordThreat(unitID, ppID[i], srcGUID)
 				recordThreat(unitID, ptID[i], srcGUID)
@@ -1553,57 +1636,57 @@ function Omen:RecordThreat(srcGUID)
 	recordThreat(unitID, "mouseovertarget", srcGUID)
 end
 
-function Omen:UpdateCountDowns()
-	if timers.UpdateCountDowns then
-		self:CancelTimer(timers.UpdateCountDowns, true)
-		timers.UpdateCountDowns = nil
-	end
-
-	local mobGUID = self.guid
-	for i = 1, #bars do
-		local bar = bars[i]
-		local guid = bar.guid
-		if guid then
-			-- Update the text on the bar
-			if mifadeThreat[guid] and mifadeThreat[guid].display then
-				if tempThreatExpire[guid] then
-					bar.Text1:SetFormattedText("%s [%.0f]", guidNameLookup[guid], tempThreatExpire[guid] - GetTime())
-				else
-					bar.Text1:SetText(guidNameLookup[guid])
-				end
-				if not timers.UpdateCountDowns then
-					timers.UpdateCountDowns = self:ScheduleTimer("UpdateCountDowns", 0.25)
-				end
-			elseif tempThreat[mobGUID] and tempThreat[mobGUID][guid] then
-				local expireTime = 30
-				for srcGUID, damage in pairs(tempThreat[mobGUID][guid]) do
-					if tempThreatExpire[srcGUID] then
-						local expire = tempThreatExpire[srcGUID] - GetTime()
-						if expire > 0 and expire < expireTime then expireTime = expire end
-					end
-				end
-				bar.Text1:SetFormattedText("%s [%.0f]", guidNameLookup[guid], expireTime)
-				if not timers.UpdateCountDowns then
-					timers.UpdateCountDowns = self:ScheduleTimer("UpdateCountDowns", 0.25)
-				end
-			else
-				bar.Text1:SetText(guidNameLookup[guid])
-			end
+local function setBarName(bar, guid, mobGUID)
+	local fade = not testMode and mifadeThreat[guid]
+	local expires = fade and fade.expires
+	local sources = tempThreat[mobGUID] and tempThreat[mobGUID][guid]
+	if sources and not fade then
+		for source in pairs(sources) do
+			local time = tempThreatExpire[source]
+			if time and (not expires or time < expires) then expires = time end
 		end
+	end
+	if expires then
+		bar.Text1:SetFormattedText("%s [%.0f]", guidNameLookup[guid], max(0, expires - GetTime()))
+		if not timers.UpdateCountDowns then
+			timers.UpdateCountDowns = Omen:ScheduleTimer("UpdateCountDowns", 0.25)
+		end
+	else
+		bar.Text1:SetText(guidNameLookup[guid])
 	end
 end
 
-function Omen:PLAYER_ENTERING_WORLD()
-	manualToggle = false
-	wipe(guidNameLookup)
+function Omen:UpdateCountDowns()
+	timers.UpdateCountDowns = nil
+	if testMode or not self.Anchor:IsShown() then return end
+	for i = 1, #bars do
+		local bar = bars[i]
+		if bar.guid and bar:IsShown() then setBarName(bar, bar.guid, self.guid) end
+	end
+end
+
+function Omen:ResetThreatEffects()
+	for guid in pairs(transferTimers) do cancelEffectTimer(transferTimers, guid) end
+	for guid in pairs(fadeTimers) do cancelEffectTimer(fadeTimers, guid) end
+	cancelEffectTimer(timers, "UpdateCountDowns")
 	wipe(mdtricksActors)
 	wipe(mdtricksActiveActors)
+	wipe(transferTargets)
 	wipe(tempThreatExpire)
 	delTable(mifadeThreat)
 	mifadeThreat = newTable()
 	delTable(tempThreat)
 	tempThreat = newTable()
-	self:PARTY_MEMBERS_CHANGED()
+end
+
+function Omen:PLAYER_ENTERING_WORLD()
+	manualToggle = false
+	wipe(guidNameLookup)
+	self:ResetThreatEffects()
+	self:ClearAll()
+	self:GROUP_ROSTER_UPDATE()
+	if timers.UpdatePartyGUIDs then self:UpdatePartyGUIDs() end
+	self:PLAYER_TARGET_CHANGED()
 end
 
 
@@ -1659,21 +1742,47 @@ local function sortfunction(a, b)
 	return threatTable[a] > threatTable[b]
 end
 
+local pullMultiplier
+local function getPullMultiplier(mob)
+	if testMode then return 1.3 end
+	if pullMultiplier then return pullMultiplier end
+	local near = IsItemInRange(37727, mob)
+	if near == nil then near = CheckInteractDistance(mob, 3) end
+	return (near == 1 or near == true) and 1.1 or 1.3
+end
+
+local function isTankStance(class)
+	if class == "WARRIOR" then return GetShapeshiftFormID() == 18 end
+	if class == "DRUID" then return GetShapeshiftFormID() == BEAR_FORM end
+	if class == "MONK" and GetShapeshiftFormID() == 23 then return true end
+	local spellID = class == "MONK" and 115069 or class == "PALADIN" and 25780 or class == "DEATHKNIGHT" and 48263
+	if not spellID then return false end
+	local name = GetSpellInfo(spellID)
+	if not name then return false end
+	if UnitAura("player", name, nil, "HELPFUL") then return true end
+	local form = GetShapeshiftForm()
+	return form and form > 0 and select(2, GetShapeshiftFormInfo(form)) == name
+end
+
 local function updatethreat(unitid, mobunitid)
 	local guid = UnitGUID(unitid)
 	if guid and not threatTable[guid] then
 		local isTanking, state, scaledPercent, rawPercent, threatValue = UnitDetailedThreatSituation(unitid, mobunitid)
-		if threatValue then
-			if threatValue <= 0 and mifadeThreat[guid] then
-				threatValue = mifadeThreat[guid][UnitGUID(mobunitid)] or 0
-				-- Check for glyphed Hand of Salvation
-				if threatValue > 0 then mifadeThreat[guid].display = true end
-			end
+		if unitid == "player" and not isTanking and scaledPercent and scaledPercent > 0 and rawPercent and rawPercent > 0 then
+			local ratio = rawPercent / scaledPercent
+			if abs(ratio - 1.1) < 0.02 then pullMultiplier = 1.1 end
+			if abs(ratio - 1.3) < 0.02 then pullMultiplier = 1.3 end
+		end
+		threatValue = scaleThreat(threatValue)
+		if (not threatValue or threatValue <= 0) and mifadeThreat[guid] then
+			threatValue = mifadeThreat[guid][UnitGUID(mobunitid)] or 0
+		end
+		if threatValue and threatValue >= 0 then
 			if threatValue > topthreat then topthreat = threatValue end
-			if isTanking then tankGUID = guid end
+			if isTanking and threatValue > 0 then tankGUID = guid end
+			if not rawget(guidNameLookup, guid) then guidNameLookup[guid] = UnitName(unitid) end
 			threatTable[guid] = threatValue
 		else
-			-- We use the special value -1 to indicate nil here.
 			threatTable[guid] = -1
 		end
 	end
@@ -1688,15 +1797,16 @@ function Omen:FindThreatMob()
 	local name, name2
 	for i = 1, #t do
 		local mob = t[i]
-		if UnitExists(mob) then
+		local guid = UnitGUID(mob)
+		if guid then
 			name2 = UnitName(mob)
-			guidNameLookup[UnitGUID(mob)] = name2
+			guidNameLookup[guid] = name2
 			if not name then name = name2 end
 			if not UnitIsPlayer(mob) and UnitCanAttack("player", mob) and UnitHealth(mob) > 0 then
 				if not db.IgnorePlayerPets or not UnitPlayerControlled(mob) then
 					self.TitleText:SetText(name2)
 					self.unitID = mob
-					self.guid = UnitGUID(mob)
+					self.guid = guid
 					return mob
 				end
 			end
@@ -1718,14 +1828,10 @@ function Omen:UpdateBars()
 	OmenUpdateBarsThrotleFrame:Show()
 end
 
-local queried = false
 function Omen:UpdateBarsReal()
-	if db.Autocollapse and db.CollapseHide then
-		-- Update the visibility because it could have been hidden on 0 bars
-		self.BarList.barsShown = 1 -- Dummy value
-		self:UpdateVisible()
-	end
-	if not self.Anchor:IsShown() then
+	if not self:IsEnabled() then return end
+	local collapseHide = db.Autocollapse and db.CollapseHide and not testMode
+	if not self.Anchor:IsShown() and not (collapseHide and shouldShow()) then
 		self.BarList.barsShown = 0
 		return
 	end
@@ -1733,7 +1839,7 @@ function Omen:UpdateBarsReal()
 	local myGUID = UnitGUID("player")
 	local dbBar = db.Bar
 	local mob, mobGUID, mobTargetGUID
-	topthreat = -1
+	topthreat, pullMultiplier = 0, nil
 
 	if testMode then
 		threatTable = newTable()
@@ -1744,13 +1850,13 @@ function Omen:UpdateBarsReal()
 			else
 				threatTable[i] = i*5000
 				guidNameLookup[i] = showClassesOptionTable[key]
-				if key ~= "*NOTINPARTY*" then guidClassLookup[i] = key end
+				guidClassLookup[i] = key ~= "*NOTINPARTY*" and key or nil
 				key = next(showClassesOptionTable, key) or next(showClassesOptionTable)
 			end
 		end
 		tankGUID = 25
 		topthreat = 25*5000
-		mob = ""
+		self.unitID, self.guid = nil, nil
 		self.TitleText:SetText(L["Test Mode"])
 	else
 		mob = self:FindThreatMob()
@@ -1758,18 +1864,12 @@ function Omen:UpdateBarsReal()
 			self:ClearAll()
 			return
 		end
-		mobGUID = UnitGUID(mob)
-
-		-- Schedule a repeating timer for updating threat on "targettarget"
-		-- since we get no events on a targettarget change.
-		if mob == "targettarget" and not timers.UpdateBars then
-			timers.UpdateBars = self:ScheduleRepeatingTimer("UpdateBars", 0.5)
-		end
+		mobGUID = self.guid
 
 		-- We want the mob's target just in case the tank isn't
 		-- in our raid (say an NPC or some other player)
 		local mobTarget = mob.."target"
-		local mobTargetGUID = UnitGUID(mobTarget)
+		mobTargetGUID = UnitGUID(mobTarget)
 		if mobTargetGUID then
 			guidNameLookup[mobTargetGUID] = UnitName(mobTarget)
 		end
@@ -1777,18 +1877,21 @@ function Omen:UpdateBarsReal()
 		threatTable = newTable()
 		threatTable[mobGUID] = -1
 		tankGUID = nil
+		updatethreat("player", mob)
+		updatethreat("pet", mob)
+		updatethreat("pettarget", mob)
 
 		-- Get data for threat on mob by scanning the whole raid
 		if inParty or inRaid then
 			if inRaid then
-				for i = 1, GetNumRaidMembers() do
+				for i = 1, GetNumGroupMembers() do
 					updatethreat(rID[i], mob)
 					updatethreat(rpID[i], mob)
 					updatethreat(rtID[i], mob)
 					updatethreat(rptID[i], mob)
 				end
 			else
-				for i = 1, GetNumPartyMembers() do
+				for i = 1, GetNumSubgroupMembers() do
 					updatethreat(pID[i], mob)
 					updatethreat(ppID[i], mob)
 					updatethreat(ptID[i], mob)
@@ -1796,12 +1899,6 @@ function Omen:UpdateBarsReal()
 				end
 			end
 
-		end
-		if not inRaid then
-			updatethreat("player", mob)
-			updatethreat("pet", mob)
-			updatethreat("target", mob)
-			updatethreat("pettarget", mob)
 		end
 		updatethreat("target", mob)
 		updatethreat("targettarget", mob)
@@ -1811,24 +1908,16 @@ function Omen:UpdateBarsReal()
 		updatethreat("mouseover", mob)
 		updatethreat("mouseovertarget", mob)
 	end
-	local tankThreat = tankGUID and threatTable[tankGUID] or mobTargetGUID and threatTable[mobTargetGUID] or topthreat
-
+	if not tankGUID and mobTargetGUID and (threatTable[mobTargetGUID] or 0) > 0 then tankGUID = mobTargetGUID end
+	local tankThreat = tankGUID and threatTable[tankGUID] or topthreat
 	if dbBar.ShowAggroBar and tankThreat > 0 then
-		if GetItemInfo(37727) then -- 5 yards (Ruby Acorn - http://www.wowhead.com/?item=37727)
-			threatTable["AGGRO"] = tankThreat * (IsItemInRange(37727, mob) == 1 and 1.1 or 1.3)
-		else -- 9 yards compromise
-			threatTable["AGGRO"] = tankThreat * (CheckInteractDistance(mob, 3) and 1.1 or 1.3)
-			if not queried and not ItemRefTooltip:IsVisible() then
-				ItemRefTooltip:SetHyperlink("item:37727")
-				queried = true -- Only query once per session
-			end
-		end
+		threatTable["AGGRO"] = tankThreat * getPullMultiplier(mob)
 	end
 
 	-- Sort the threatTable
 	local i = 1
 	for k, v in pairs(threatTable) do
-		if v ~= -1 then
+		if v >= 0 then
 			sortTable[i] = k
 			i = i + 1
 		end
@@ -1862,7 +1951,11 @@ function Omen:UpdateBarsReal()
 	end
 
 	-- Check how many bars of space we have
-	local numBars = db.Autocollapse and db.NumBars or floor((h - dbBar.Height) / (dbBar.Height + dbBar.Spacing) + 1.01)
+	local numBars = db.Autocollapse and max(db.NumBars, dbBar.ShowHeadings and 2 or 1) or floor((h - dbBar.Height) / (dbBar.Height + dbBar.Spacing) + 1.01)
+	if numBars < 1 then
+		self:ClearAll()
+		return
+	end
 
 	i = 1 -- Counts one higher than number of bars used
 	if dbBar.ShowHeadings then
@@ -1891,48 +1984,25 @@ function Omen:UpdateBarsReal()
 			local threat = threatTable[guid]
 
 			-- Update the text on the bar
-			if mifadeThreat[guid] and mifadeThreat[guid].display then
-				if tempThreatExpire[guid] then
-					bar.Text1:SetFormattedText("%s [%.0f]", guidNameLookup[guid], tempThreatExpire[guid] - GetTime())
-				else
-					bar.Text1:SetText(guidNameLookup[guid])
-				end
-				if not timers.UpdateCountDowns then
-					timers.UpdateCountDowns = self:ScheduleTimer("UpdateCountDowns", 0.25)
-				end
-			elseif tempThreat[mobGUID] and tempThreat[mobGUID][guid] then
-				local expireTime = 30
-				for srcGUID, damage in pairs(tempThreat[mobGUID][guid]) do
-					if tempThreatExpire[srcGUID] then
-						local expire = tempThreatExpire[srcGUID] - GetTime()
-						if expire > 0 and expire < expireTime then expireTime = expire end
-					end
-				end
-				bar.Text1:SetFormattedText("%s [%.0f]", guidNameLookup[guid], expireTime)
-				if not timers.UpdateCountDowns then
-					timers.UpdateCountDowns = self:ScheduleTimer("UpdateCountDowns", 0.25)
-				end
-			else
-				bar.Text1:SetText(guidNameLookup[guid])
-			end
+			setBarName(bar, guid, mobGUID)
 			if dbBar.ShowPercent and dbBar.ShowValue then
-				if dbBar.ShortNumbers and threat >= 100000 then
-					bar.Text2:SetFormattedText("%2.1fk [%d%%]", threat / 100000, tankThreat == 0 and 0 or threat / tankThreat * 100)
+				if dbBar.ShortNumbers and threat >= 1000 then
+					bar.Text2:SetFormattedText("%2.1fk [%d%%]", threat / 1000, tankThreat == 0 and 0 or threat / tankThreat * 100)
 				else
-					bar.Text2:SetFormattedText("%d [%d%%]", threat / 100, tankThreat == 0 and 0 or threat / tankThreat * 100)
+					bar.Text2:SetFormattedText("%d [%d%%]", threat, tankThreat == 0 and 0 or threat / tankThreat * 100)
 				end
 			elseif dbBar.ShowValue then
-				if dbBar.ShortNumbers and threat >= 100000 then
-					bar.Text2:SetFormattedText("%2.1fk", threat / 100000)
+				if dbBar.ShortNumbers and threat >= 1000 then
+					bar.Text2:SetFormattedText("%2.1fk", threat / 1000)
 				else
-					bar.Text2:SetFormattedText("%d", threat / 100)
+					bar.Text2:SetFormattedText("%d", threat)
 				end
 			else
 				bar.Text2:SetFormattedText("%d%%", tankThreat == 0 and 0 or threat / tankThreat * 100)
 			end
 
 			-- Update the color of the bar
-			local c = (mifadeThreat[guid] and mifadeThreat[guid].display and dbBar.FadeBarColor) or
+			local c = (not testMode and mifadeThreat[guid] and mifadeThreat[guid].display and dbBar.FadeBarColor) or
 				(guid == myGUID and dbBar.UseMyBarColor and dbBar.MyBarColor) or
 				(guid == tankGUID and dbBar.UseTankBarColor and dbBar.TankBarColor) or
 				(guid == "AGGRO" and dbBar.AggroBarColor) or
@@ -1966,9 +2036,10 @@ function Omen:UpdateBarsReal()
 				bar.texture2:Show()
 			end
 
-			if dbBar.AnimateBars and self.Anchor.IsMovingOrSizing ~= 2 then
+			if dbBar.AnimateBars and self.Anchor.IsMovingOrSizing ~= 2 and bar.guid == guid and (testMode or lastWarn.mobGUID == mobGUID) then
 				bar:AnimateTo(width, tempwidth)
 			else
+				stopBarAnimation(bar)
 				bar.texture:SetWidth(width)
 				bar.texture2:SetWidth(tempwidth)
 			end
@@ -1987,52 +2058,70 @@ function Omen:UpdateBarsReal()
 	end
 	self.BarList:Show()
 	self.BarList.barsShown = dbBar.ShowHeadings and i-2 or i-1
+	if collapseHide and not self.Anchor.IsMovingOrSizing then
+		self:_toggle(self.BarList.barsShown > 0)
+		collapsed = self.BarList.barsShown == 0
+	end
 
 	-- Threat warnings
 	if testMode then
 		threatTable = delTable(threatTable)
-	elseif myGUID then
-		local myClass = guidClassLookup[myGUID]
-		local myThreatPercent = tankThreat == 0 and 0 or threatTable[myGUID] / tankThreat * 100
+	else
+		local myThreat = myGUID and threatTable[myGUID] or 0
+		local myThreatPercent = tankThreat > 0 and myThreat > 0 and myThreat / tankThreat * 100 or 0
+		local currentTank = tankGUID or (sortTable[1] == "AGGRO" and sortTable[2] or sortTable[1])
 		local t = db.Warnings
 		if lastWarn.mobGUID == mobGUID and myThreatPercent >= t.Threshold and t.Threshold > lastWarn.threatpercent then
-			if not t.DisableWhileTanking or not (myClass == "WARRIOR" and GetBonusBarOffset() == 2 or
-			  myClass == "DRUID" and GetBonusBarOffset() == 3 or
-			  myClass == "PALADIN" and UnitAura("player", GetSpellInfo(25780)) or
-			  myClass == "DEATHKNIGHT" and GetShapeshiftForm() ~= 0 and GetShapeshiftFormInfo(GetShapeshiftForm()) == "Interface\\Icons\\Spell_Deathknight_FrostPresence") then
-				self:Warn(t.Sound, t.Flash, t.Shake, t.Message and L["Passed %s%% of %s's threat!"]:format(t.Threshold, guidNameLookup[lastWarn.tankGUID]))
+			if not t.DisableWhileTanking or not isTankStance(guidClassLookup[myGUID] or select(2, UnitClass("player"))) then
+				local warningTank = currentTank == myGUID and lastWarn.tankGUID or currentTank
+				self:Warn(t.Sound, t.Flash, t.Shake, t.Message and L["Passed %s%% of %s's threat!"]:format(t.Threshold, guidNameLookup[warningTank]))
 			end
 		end
 		-- Remove TPS data if the last scanned mob is different
-		if lastWarn.mobGUID ~= mobGUID then
-			delTable(threatStore)
-			threatStore = newTable()
-			wipe(threatStoreTime)
+		local keepHistory = dbBar.ShowTPS and self.BarList.barsShown > 0
+		if lastWarn.mobGUID ~= mobGUID or not keepHistory then
+			if threatStore[1] then
+				delTable(threatStore)
+				threatStore = newTable()
+				wipe(threatStoreTime)
+			end
 		end
-		tinsert(threatStore, threatTable)
-		tinsert(threatStoreTime, GetTime())
-		-- Store last scanned mob GUID
-		local u = tankGUID or mobTargetGUID or (dbBar.ShowAggroBar and sortTable[2] or sortTable[1])
-		if u ~= "AGGRO" then
-			lastWarn.mobGUID = mobGUID
-			lastWarn.tankGUID = u
-			lastWarn.threatpercent = myThreatPercent
+		if keepHistory then
+			local now, count = GetTime(), #threatStoreTime
+			if count > 0 and threatStoreTime[count] == now then
+				delTable(threatStore[count])
+				threatStore[count] = threatTable
+			else
+				tinsert(threatStore, threatTable)
+				tinsert(threatStoreTime, now)
+			end
+		else
+			delTable(threatTable)
 		end
+		lastWarn.mobGUID = mobGUID
+		lastWarn.tankGUID = currentTank
+		lastWarn.threatpercent = myThreatPercent
 		threatTable = nil
 	end
 end
 
 function Omen:ClearAll()
+	cancelEffectTimer(timers, "UpdateCountDowns")
 	for i = 0, #bars do
+		stopBarAnimation(bars[i])
+		bars[i].guid = nil
 		bars[i]:Hide()
 	end
 	self.TitleText:SetText(self.defaultTitle)
 	if db.Autocollapse then
 		self.Anchor:SetHeight(self.Title:GetHeight())
 		self.BarList:Hide()
-		if db.CollapseHide and not self.Anchor.IsMovingOrSizing and not manualToggle then
+		if not testMode and db.CollapseHide and not self.Anchor.IsMovingOrSizing and not manualToggle then
+			collapsed = collapsed or self.Anchor:IsShown()
 			self.Anchor:Hide()
 		end
+	else
+		self.BarList:Show()
 	end
 	self.BarList.barsShown = 0
 	-- Store last scanned mob GUID
@@ -2043,7 +2132,7 @@ function Omen:ClearAll()
 	delTable(threatStore)
 	threatStore = newTable()
 	wipe(threatStoreTime)
-	threatTable = nil
+	threatTable = delTable(threatTable)
 end
 
 function Omen:UpdateTPS()
@@ -2062,7 +2151,7 @@ function Omen:UpdateTPS()
 		return
 	end
 	-- Remove data that is too old
-	local TPSWindow = db.Bar.TPSWindow
+	local TPSWindow = max(1, tonumber(db.Bar.TPSWindow) or 10)
 	local startTime = GetTime() - TPSWindow
 	while threatStoreTime[2] and startTime > threatStoreTime[2] do
 		delTable(tremove(threatStore, 1))
@@ -2070,7 +2159,7 @@ function Omen:UpdateTPS()
 	end
 	-- Now check that we still have enough data
 	local dataSize = #threatStoreTime
-	if dataSize == 0 or startTime <= threatStoreTime[1] then
+	if dataSize == 0 or startTime < threatStoreTime[1] then
 		-- We do not have enough data, TPSWindow seconds has not passed
 		for i = 1, numBars do
 			bars[i].Text3:SetText("??")
@@ -2096,11 +2185,11 @@ function Omen:UpdateTPS()
 			local baseThreat = threatStore[1][guid]
 			local secondThreat = threatStore[2][guid]
 			local finalThreat = threatStore[dataSize][guid]
-			if baseThreat and secondThreat and finalThreat then
+			if baseThreat and baseThreat >= 0 and secondThreat and secondThreat >= 0 and finalThreat and finalThreat >= 0 then
 				-- Calculate TPS
 				local ratio = (startTime - threatStoreTime[1]) / (threatStoreTime[2] - threatStoreTime[1])
 				local startThreat = (secondThreat - baseThreat) * ratio + baseThreat
-				bar.Text3:SetFormattedText("%d", (finalThreat - startThreat) / TPSWindow / 100)
+				bar.Text3:SetFormattedText("%d", (finalThreat - startThreat) / TPSWindow)
 			else
 				-- We don't have enough data for this unit
 				bar.Text3:SetText("??")
@@ -2122,8 +2211,7 @@ do
 	end
 	local function toggleFocus() Omen:ToggleFocus() end
 	local function toggleTestMode()
-		testMode = not testMode
-		Omen:UpdateBars()
+		Omen:SetTestMode(not testMode)
 		LibStub("AceConfigRegistry-3.0"):NotifyChange("Omen")
 	end
 	local function showConfig() Omen:ShowConfig() end
@@ -2225,7 +2313,7 @@ end
 
 function Omen:ShowConfig()
 	-- Open the profiles tab before, so the menu expands
-	InterfaceOptionsFrame_OpenToCategory(self.optionsFrames.Profiles)
+	if not SettingsPanel then InterfaceOptionsFrame_OpenToCategory(self.optionsFrames.Profiles) end
 	InterfaceOptionsFrame_OpenToCategory(self.optionsFrames.Omen)
 end
 
@@ -2269,6 +2357,15 @@ Omen.OptionsSlash = {
 				Omen.Anchor:ClearAllPoints()
 				Omen.Anchor:SetPoint("CENTER", UIParent, "CENTER")
 				Omen:SetAnchors()
+			end,
+		},
+		test = {
+			type = "execute",
+			name = L["Test Mode"],
+			desc = L["Test Mode"].." ( /omen test )",
+			func = function()
+				Omen:SetTestMode(not testMode)
+				LibStub("AceConfigRegistry-3.0"):NotifyChange("Omen")
 			end,
 		},
 		config = {
@@ -2408,8 +2505,7 @@ Omen.Options = {
 					order = 9,
 					get = function(info) return testMode end,
 					set = function(info, value)
-						testMode = value
-						Omen:UpdateBars()
+						Omen:SetTestMode(value)
 					end,
 				},
 				MinimapIcon = {
@@ -2930,6 +3026,18 @@ Omen.Options = {
 					name = L["Short Numbers"],
 					desc = L["Display large numbers in Ks"],
 					disabled = function() return not db.Bar.ShowValue end
+				},
+				LegacyThreatScale = {
+					type = "toggle",
+					order = 3.5,
+					name = L["Legacy threat scale"],
+					desc = L["Divide threat and TPS by 100 if the server returns hundredths."],
+					set = function(info, value)
+						db.Bar.LegacyThreatScale = value
+						Omen:ResetThreatEffects()
+						Omen:ClearAll()
+						Omen:UpdateBars()
+					end,
 				},
 				Height = {
 					type = "range",

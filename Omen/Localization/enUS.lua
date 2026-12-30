@@ -142,6 +142,8 @@ L["Bar Settings"] = true
 L["Configure bar settings."] = true
 L["Animate Bars"] = true
 L["Smoothly animate bar changes"] = true
+L["Legacy threat scale"] = true
+L["Divide threat and TPS by 100 if the server returns hundredths."] = true
 L["Short Numbers"] = true
 L["Display large numbers in Ks"] = true
 L["Bar Texture"] = true
@@ -221,7 +223,7 @@ L["Print a message to screen when you accumulate too much threat"] = true
 L["Warning Threshold %"] = true
 L["Sound to play"] = true
 L["Disable while tanking"] = true
-L["DISABLE_WHILE_TANKING_DESC"] = "Do not give out any warnings if Defensive Stance, Bear Form, Righteous Fury or Frost Presence is active."
+L["DISABLE_WHILE_TANKING_DESC"] = "Suppress warnings in a tanking stance, Bear Form, Stance of the Sturdy Ox, Righteous Fury or a tanking presence."
 L["Test warnings"] = true
 
 -- Config strings, for Fubar
